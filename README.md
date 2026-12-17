@@ -5,9 +5,9 @@ to pick and summarize what matters to *you*, and emails you a clean, phone-frien
 
 - **Your topics, your words.** You describe what you care about in plain language ("Rio politics, explain who
   people are, stay neutral"), and the AI filters for that.
-- **Any AI tool.** Claude Code, Ollama (free, runs locally), OpenAI or Gemini through the `llm` tool, or any
-  command-line tool that reads a prompt and prints an answer.
-- **No made-up links.** The AI can only use links that really came from your feeds; anything else is dropped.
+- **Any AI tool.** A free local model through Ollama, Claude Code, OpenAI or Gemini through the `llm` tool, or
+  any command-line tool that reads a prompt and prints an answer.
+- **No made-up links.** The AI picks articles by their number in the list, and the script fills in the real link.
 - **Nothing to install but Python.** Standard library only: no packages, no server, no database.
 - **Once a day, even if your computer was off.** It catches up the next time you turn the computer on.
 
@@ -42,6 +42,8 @@ Copy `config.example.json` to `config.json` and edit it:
 |---|---|
 | `digest_name` | The name at the top of the email and in the subject |
 | `language` | The language the digest is written in (feeds can be in any language) |
+| `keep_article_language` | `true` writes each story in its article's language instead of translating |
+| `ai_provider` | `"command"` (default) or `"ollama"` (see step 3) |
 | `ai_command` | The AI tool to run (see step 3) |
 | `earliest_hour` | Don't send before this hour (0-23). Useful with hourly schedulers (step 6) |
 | `email.to` | Where the digest is sent |
@@ -50,13 +52,26 @@ Copy `config.example.json` to `config.json` and edit it:
 
 ### 3. Choose your AI tool
 
-`ai_command` is the command as a list. The script sends the prompt to it on standard input and reads the
-answer from standard output. Some options:
+**Option A: a free local model with [Ollama](https://ollama.com)** (no API costs, runs on your computer).
+Install Ollama, pull a model (`ollama pull qwen3:4b`), and add to `config.json`:
+
+```json
+"ai_provider": "ollama",
+"ollama": { "model": "qwen3:4b", "num_ctx": 24576, "max_candidates_per_topic": 40 },
+"fallback_to_command": true
+```
+
+The script sends one topic at a time with a fixed JSON format, which keeps small models reliable, and starts
+`ollama serve` itself if Ollama isn't running. A 4B model takes about a minute on an 8 GB graphics card. Expect
+plainer writing than a big cloud model, and check that numbers in summaries match the articles. With
+`fallback_to_command`, a day where Ollama fails uses `ai_command` instead, so you never miss a digest.
+
+**Option B: any command-line AI tool** (`"ai_provider": "command"`, the default). `ai_command` is the command as a
+list; the script sends the prompt on standard input and reads the answer from standard output:
 
 | Tool | `ai_command` | Notes |
 |---|---|---|
 | [Claude Code](https://claude.com/claude-code) | `["claude", "-p", "--output-format", "text"]` | Uses your Claude login. Best results in our testing. |
-| [Ollama](https://ollama.com) (local, free) | `["ollama", "run", "llama3.1"]` | Runs on your computer. Small models sometimes return broken JSON; bigger is better. |
 | [`llm`](https://llm.datasette.io) (OpenAI, Gemini, ...) | `["llm", "-m", "<model name>"]` | Run `llm keys set openai` (or install a plugin such as `llm-gemini`) first. |
 
 Any other tool works if it reads the prompt from standard input and prints the answer. If a scheduler can't find

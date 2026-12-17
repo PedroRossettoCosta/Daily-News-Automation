@@ -1,6 +1,7 @@
 {
   "digest_name": "Calçadão",
   "language": "English",
+  "keep_article_language": false,
   "ai_command": ["claude", "-p", "--output-format", "text"],
   "ai_timeout_seconds": 900,
   "earliest_hour": 0,

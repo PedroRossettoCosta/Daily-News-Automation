@@ -181,6 +181,6 @@ def render_html(d, today, scanned, wave_src, digest_name="Calçadão"):
   </div>
   <img src="{e(wave_src)}" alt="" width="600" style="display:block;width:100%;height:auto;border:0">
   <div class="wrap" style="padding:22px 24px 40px">
-    <p style="margin:0;font-family:{SANS};font-size:13px;line-height:1.6;color:{MUTED}">That's the whole walk for today. An AI picked and summarized these from your news feeds; every link goes to the original article. To change what you get, edit <strong style="color:{INK}">topics.md</strong>.</p>
+    <p style="margin:0;font-family:{SANS};font-size:13px;line-height:1.6;color:{MUTED}">That's the whole walk for today. An AI picked and summarized these from your news feeds; every link goes to the original article. To change what you get, edit <strong style="color:{INK}">topics.md</strong>.{(' Written by ' + e(d.get('written_by')) + '.') if d.get('written_by') else ''}</p>
   </div>
 </div></body></html>"""

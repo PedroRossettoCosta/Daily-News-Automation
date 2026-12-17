@@ -18,6 +18,7 @@ import shutil
 import smtplib
 import subprocess
 import sys
+import time
 import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
@@ -219,44 +220,89 @@ def collect(topics, seen, today):
     return by_topic
 
 
-# ---------- Claude ----------
+# ---------- AI ----------
+# Two ways to run the AI step (config "ai_provider"):
+#   "ollama":  a local model through Ollama's HTTP API, one call per topic plus one for the top three.
+#              Small models do much better with short prompts and a fixed JSON schema.
+#   "command": any CLI that reads the prompt on stdin and prints the answer (claude -p, llm, ...),
+#              one call for everything. Also the fallback when Ollama fails, if "fallback_to_command" is true.
+# Either way the model refers to articles by their number in the list, never by URL: models garble
+# long URLs, and a number can be checked.
 
-def build_prompt(topics, by_topic, today, language):
-    parts = [
-        f"You are writing my personal morning news digest for {today:%A, %d %B %Y}, in {language}.",
-        "Below are my topics (with what I care about) and candidate articles from RSS feeds.",
-        "",
-        "Rules:",
-        "- Some sources are in Portuguese; write everything in the digest language anyway.",
-        "- Keep only items that match my stated interests. Merge items covering the same story (use the best URL).",
-        "- Per topic at most 6 stories, most important first. Follow any per-topic count given in my interests. An empty list is fine if nothing is relevant.",
-        "- headline: short and clear (max ~12 words), your own words.",
-        "- summary: at most 60 words: what happened, plus the context my interests ask for. Be brief.",
-        "- why: one short sentence (max 25 words) on why it matters to me specifically.",
-        "- url must be copied exactly from the candidates. Never invent facts, numbers or links.",
-        "- top3: the three most important stories of the day overall, each also listed in its topic.",
-        "- intro: one friendly sentence summing up the day's news.",
-        "",
-        "Reply with ONLY a JSON object, no code fences, in this shape:",
-        '{"intro": "...", "top3": [{"headline": "...", "url": "...", "topic": "..."}],'
-        ' "topics": [{"name": "<topic name as given>", "stories": [{"headline": "...", "summary": "...",'
-        ' "why": "...", "url": "...", "source": "<publication name>"}]}]}',
-        "",
+STORY_FIELDS = {"item": {"type": "integer"}, "headline": {"type": "string"},
+                "summary": {"type": "string"}, "why": {"type": "string"}}
+STORY_SCHEMA = {"type": "object", "properties": STORY_FIELDS, "required": list(STORY_FIELDS)}
+
+
+def write_in(language):
+    if CONFIG.get("keep_article_language"):
+        return "Write each story in the same language as its article (do not translate)."
+    return f"Write everything in natural, fluent {language}, translating from the article's language if needed."
+
+
+def rules(language):
+    return [
+        write_in(language),
+        "Keep only articles that match my stated interests. When several cover the same story, keep the best one.",
+        "At most 6 stories per topic, most important first. Follow any per-topic count in my interests. "
+        "An empty list is fine when nothing is relevant.",
+        "item: the article's number in the candidate list.",
+        "headline: short and clear, max 12 words, in your own words.",
+        "summary: max 60 words: what happened, plus the context my interests ask for "
+        "(who a person is, what a law or case is about).",
+        "why: one sentence, max 25 words, on the concrete effect on me or on the place or field involved. "
+        "Never start with 'This is important' or 'This matters'.",
+        "Never invent facts, names or numbers that are not in the article.",
     ]
-    for t in topics:
-        parts.append(f"# TOPIC: {t['name']}\nInterests: {t['interests']}\nCandidates:")
-        items = by_topic[t["name"]]
-        if not items:
-            parts.append("(none)")
-        for i, it in enumerate(items, 1):
-            when = it["date"].strftime("%Y-%m-%d %H:%M UTC") if it["date"] else "unknown date"
-            parts.append(f"{i}. {it['title']} | {it['source']} | {when}\n   {it['link']}\n   {it['summary']}")
-        parts.append("")
-    return "\n".join(parts)
 
 
-def ask_ai(prompt):
-    """Run the configured AI command (prompt on stdin, answer on stdout) and parse its JSON reply."""
+def candidates_text(t, items, excerpt=400):
+    lines = [f"# TOPIC: {t['name']}", f"My interests: {t['interests']}", "Candidates:"]
+    if not items:
+        lines.append("(none)")
+    for i, it in enumerate(items, 1):
+        when = it["date"].strftime("%Y-%m-%d %H:%M UTC") if it["date"] else "unknown date"
+        lines.append(f"{i}. {it['title']} | {it['source']} | {when}\n   {it['summary'][:excerpt]}")
+    return "\n".join(lines)
+
+
+def topic_prompt(t, items, today, language):
+    return "\n".join([f"You are writing one section of my personal news digest for {today:%A, %d %B %Y}.", "",
+                      "Rules:", *("- " + r for r in rules(language)), "",
+                      'Reply with JSON only: {"stories": [{"item": 3, "headline": "...", "summary": "...", "why": "..."}]}',
+                      "", candidates_text(t, items, excerpt=220), "",
+                      "Remember: pick only what matches my interests above. " + write_in(language)])
+
+
+def top_prompt(chosen, today, language):
+    listing = "\n".join(f"{i}. [{c['topic']}] {c['headline']}: {c['summary']}" for i, c in enumerate(chosen, 1))
+    return "\n".join([
+        f"These are today's stories ({today:%A, %d %B %Y}) in my personal news digest.",
+        "Pick the three most important overall (by their numbers), and write one friendly sentence in "
+        f"{language} that sums up the day's news (max 45 words).",
+        'Reply with JSON only: {"intro": "...", "top3": [4, 1, 9]}', "", listing])
+
+
+def full_prompt(topics, by_topic, today, language):
+    return "\n".join([f"You are writing my personal morning news digest for {today:%A, %d %B %Y}.",
+                      "Below are my topics, what I care about in each, and numbered candidate articles.", "",
+                      "Rules:", *("- " + r for r in rules(language)),
+                      "- top3: the three most important stories of the day overall (topic name and item number).",
+                      "- intro: one friendly sentence summing up the day's news.", "",
+                      "Reply with ONLY a JSON object, no code fences, in this shape:",
+                      '{"intro": "...", "top3": [{"topic": "<topic name>", "item": 3}], "topics": [{"name": "<topic name as given>",'
+                      ' "stories": [{"item": 3, "headline": "...", "summary": "...", "why": "..."}]}]}', "",
+                      *(candidates_text(t, by_topic[t["name"]]) + "\n" for t in topics)])
+
+
+def parse_json(text):
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise RuntimeError(f"no JSON in the AI reply: {text[:300]}")
+    return json.loads(text[start:end + 1])
+
+
+def run_command(prompt):
     cmd = CONFIG.get("ai_command") or ["claude", "-p", "--output-format", "text"]
     exe = shutil.which(cmd[0])
     if not exe:
@@ -265,24 +311,120 @@ def ask_ai(prompt):
                        timeout=CONFIG.get("ai_timeout_seconds", 900), creationflags=NO_WINDOW)
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError(f"{cmd[0]} failed (exit {r.returncode}): {r.stderr.strip()[:500]}")
-    out = r.stdout.strip()
-    start, end = out.find("{"), out.rfind("}")
-    if start < 0 or end < start:
-        raise RuntimeError(f"no JSON in the AI reply: {out[:300]}")
-    return json.loads(out[start:end + 1])
+    return parse_json(r.stdout)
 
 
-def clean_digest(data, topics, valid_links):
-    """Keep only stories whose links really came from the feeds, in the configured topic order."""
-    names = [t["name"] for t in topics]
-    got = {t.get("name"): t.get("stories") or [] for t in data.get("topics", [])}
+def ollama_settings():
+    o = CONFIG.get("ollama", {})
+    return o.get("url", "http://localhost:11434").rstrip("/"), o.get("model", "qwen3:4b"), o
+
+
+def ensure_ollama(url):
+    """Start `ollama serve` if nothing answers (e.g. right after sign-in, before the Ollama app is up)."""
+    try:
+        urllib.request.urlopen(url + "/api/version", timeout=5).read()
+        return
+    except Exception:
+        exe = shutil.which("ollama")
+        if not exe:
+            raise RuntimeError("Ollama is not running and the ollama command was not found")
+        subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    for _ in range(30):
+        time.sleep(2)
+        try:
+            urllib.request.urlopen(url + "/api/version", timeout=5).read()
+            return
+        except Exception:
+            pass
+    raise RuntimeError("Ollama did not start")
+
+
+def ollama_json(prompt, schema):
+    url, model, o = ollama_settings()
+    body = {"model": model, "prompt": prompt, "stream": False, "think": False, "format": schema,
+            "keep_alive": "2m", "options": {"num_ctx": int(o.get("num_ctx", 24576)), "temperature": 0.3}}
+    req = urllib.request.Request(url + "/api/generate", data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=CONFIG.get("ai_timeout_seconds", 900)) as r:
+        return json.loads(json.load(r)["response"])
+
+
+def ask_ollama(topics, by_topic, today, language):
+    url, model, _ = ollama_settings()
+    ensure_ollama(url)
+    schema = {"type": "object", "properties": {"stories": {"type": "array", "items": STORY_SCHEMA}}, "required": ["stories"]}
+    cap = int(CONFIG.get("ollama", {}).get("max_candidates_per_topic", 40))
+    oldest = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    for t in topics:  # newest first, one feed at a time, so a busy feed can't crowd out the others
+        feeds = {}
+        for it in sorted(by_topic[t["name"]], key=lambda it: it["date"] or oldest, reverse=True):
+            feeds.setdefault(it["source"], []).append(it)
+        mixed = [f[i] for i in range(max(map(len, feeds.values()), default=0)) for f in feeds.values() if i < len(f)]
+        by_topic[t["name"]][:] = mixed[:cap]  # by_topic is reused below to map item numbers
     out_topics = []
-    for name in names:
-        stories = [s for s in got.get(name, []) if s.get("url") in valid_links and s.get("headline")]
-        out_topics.append({"name": name, "stories": stories})
-    kept = {s["url"] for t in out_topics for s in t["stories"]}
-    top3 = [s for s in data.get("top3", []) if s.get("url") in kept][:3]
-    return {"intro": data.get("intro", ""), "top3": top3, "topics": out_topics}
+    for t in topics:
+        items = by_topic[t["name"]]
+        stories = ollama_json(topic_prompt(t, items, today, language), schema)["stories"] if items else []
+        out_topics.append({"name": t["name"], "stories": stories})
+        log(f"{model}: {t['name']}: {len(stories)} stories")
+    chosen = [{"topic": t["name"], **s} for t in out_topics for s in t["stories"]
+              if isinstance(s.get("item"), int) and 1 <= s["item"] <= len(by_topic[t["name"]])]
+    top = {"intro": "", "top3": []}
+    if chosen:
+        top = ollama_json(top_prompt(chosen, today, language), {"type": "object", "properties": {
+            "intro": {"type": "string"}, "top3": {"type": "array", "items": {"type": "integer"}}}, "required": ["intro", "top3"]})
+    top3 = [{"topic": chosen[n - 1]["topic"], "item": chosen[n - 1]["item"]}
+            for n in top.get("top3", []) if isinstance(n, int) and 1 <= n <= len(chosen)]
+    return {"intro": top.get("intro", ""), "top3": top3, "topics": out_topics}
+
+
+def ask_ai(topics, by_topic, today):
+    language = CONFIG.get("language", "English")
+    if CONFIG.get("ai_provider", "command") == "ollama":
+        try:
+            return ask_ollama(topics, by_topic, today, language), "ollama"
+        except Exception as ex:
+            if not CONFIG.get("fallback_to_command"):
+                raise
+            log(f"ollama failed ({ex.__class__.__name__}: {ex}); falling back to {CONFIG.get('ai_command', ['claude'])[0]}")
+    return run_command(full_prompt(topics, by_topic, today, language)), "command"
+
+
+def short_source(name):
+    """'Folha de S.Paulo - Poder - Principal' -> 'Folha de S.Paulo'; 'g1 > Rio de Janeiro' -> 'g1'."""
+    return re.split(r"\s+[-|>:–—]\s+|:\s", name or "")[0].strip() or name
+
+
+def same_story(a, b):
+    wa, wb = (set(re.findall(r"\w{4,}", x.lower())) for x in (a, b))
+    return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5
+
+
+def clean_digest(data, topics, by_topic):
+    """Turn item numbers into real articles; drop anything that doesn't point at a real candidate."""
+    out_topics, used = [], set()
+    got = {t.get("name"): t.get("stories") or [] for t in data.get("topics", [])}
+    for t in topics:
+        items, stories = by_topic[t["name"]], []
+        for s in got.get(t["name"], []):
+            n = s.get("item")
+            if not (isinstance(n, int) and 1 <= n <= len(items)) or (t["name"], n) in used or not s.get("headline"):
+                continue
+            if any(same_story(s["headline"], x["headline"]) for x in stories):
+                continue
+            used.add((t["name"], n))
+            it = items[n - 1]
+            stories.append({"headline": s["headline"].strip(), "summary": (s.get("summary") or "").strip(),
+                            "why": (s.get("why") or "").strip(), "url": it["link"],
+                            "source": short_source(it["source"]), "image": it.get("image", ""), "item": n})
+        out_topics.append({"name": t["name"], "stories": stories})
+    by_key = {(t["name"], s["item"]): s for t in out_topics for s in t["stories"]}
+    top3 = []
+    for x in data.get("top3", []):
+        s = by_key.get((x.get("topic"), x.get("item")))
+        if s and s["url"] not in {y["url"] for y in top3}:
+            top3.append({"headline": s["headline"], "url": s["url"], "topic": x["topic"]})
+    return {"intro": data.get("intro", ""), "top3": top3[:3], "topics": out_topics}
 
 
 # ---------- rendering ----------
@@ -344,13 +486,11 @@ def build_digest(today, iso):
     log(f"collected {scanned} new items: " + ", ".join(f"{k}={len(v)}" for k, v in by_topic.items()))
     if "--dry-run" in sys.argv:
         return None, scanned
-    images = {it["link"]: it["image"] for items in by_topic.values() for it in items if it.get("image")}
-    digest = clean_digest(ask_ai(build_prompt(topics, by_topic, today, CONFIG.get("language", "English"))),
-                          topics, set(images) | {it["link"] for v in by_topic.values() for it in v})
-    for t in digest["topics"]:
-        for st in t["stories"]:
-            st["image"] = images.get(st["url"], "")
+    data, used = ask_ai(topics, by_topic, today)
+    digest = clean_digest(data, topics, by_topic)
     digest["scanned"] = scanned
+    digest["written_by"] = CONFIG.get("ollama", {}).get("model") if used == "ollama" else (CONFIG.get("ai_command") or ["claude"])[0]
+    log(f"written by {digest['written_by']}: " + ", ".join(f"{t['name']}={len(t['stories'])}" for t in digest["topics"]))
     for items in by_topic.values():
         for it in items:
             seen.setdefault(it["link"], iso)
