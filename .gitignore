@@ -1,0 +1,12 @@
+# Your own settings and secrets: never commit these
+config.json
+topics.md
+email_password.txt
+*password*.txt
+
+# Generated while running
+seen.json
+run.log
+sent/
+wave.png
+__pycache__/

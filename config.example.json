@@ -1,0 +1,14 @@
+{
+  "digest_name": "Calçadão",
+  "language": "English",
+  "ai_command": ["claude", "-p", "--output-format", "text"],
+  "ai_timeout_seconds": 900,
+  "earliest_hour": 0,
+  "email": {
+    "to": "you@example.com",
+    "username": "you@gmail.com",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "password_file": "email_password.txt"
+  }
+}
